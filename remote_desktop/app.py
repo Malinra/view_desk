@@ -357,8 +357,57 @@ def _find_free_ws_port() -> int:
                 continue
     raise RuntimeError("No free websockify port available")
 
+def _detect_real_display(default_xauth: str = "") -> tuple:
+    """探测当前真实物理桌面的 DISPLAY 与 XAUTHORITY。
+
+    GDM 注销/重新登录后，真实桌面的显示号可能从 :0 变成 :1，不能写死 :0。
+    做法：扫描当前用户的桌面会话进程（gnome-shell 等）读取其环境变量。
+    可通过环境变量 REAL_DISPLAY 强制指定。
+    """
+    forced = os.environ.get("REAL_DISPLAY")
+    if forced:
+        return forced, default_xauth
+    uid = os.getuid()
+    preferred = ("gnome-shell", "gnome-session-b", "xfce4-session",
+                 "plasmashell", "mate-session", "cinnamon-sessio")
+    found = []
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if proc.stat().st_uid != uid:
+                continue
+            comm = (proc / "comm").read_text().strip()
+            if comm not in preferred:
+                continue
+            env = dict(
+                kv.split("=", 1) for kv in
+                (proc / "environ").read_bytes().decode(errors="ignore").split("\0")
+                if "=" in kv
+            )
+        except (OSError, ValueError):
+            continue
+        disp = env.get("DISPLAY", "")
+        m = re.match(r"^:(\d+)", disp)
+        if not m or not Path(f"/tmp/.X11-unix/X{m.group(1)}").exists():
+            continue
+        found.append((preferred.index(comm), disp, env.get("XAUTHORITY", "")))
+    if found:
+        found.sort()
+        _, disp, xauth = found[0]
+        if xauth and Path(xauth).exists():
+            return disp, xauth
+        return disp, default_xauth
+    return ":0", default_xauth
+
 def start_vnc_session(username: str) -> dict:
     """为 username 启动 TigerVNC + websockify，返回会话信息。"""
+    # 已有会话但 x0vncserver / websockify 已退出（例如桌面注销重登），先清理再重建
+    with sessions_lock:
+        existing = active_sessions.get(username)
+    if existing and (existing["vnc_proc"].poll() is not None
+                     or existing["ws_proc"].poll() is not None):
+        log.warning("Stale session for %s detected (VNC/websockify exited), restarting", username)
+        stop_vnc_session(username)
+
     with sessions_lock:
         if username in active_sessions:
             return active_sessions[username]
@@ -384,12 +433,11 @@ def start_vnc_session(username: str) -> dict:
         # 确保 xstartup 脚本存在（启动 XFCE/GNOME/xterm）
         _ensure_xstartup()
 
-        # 启动 x0vncserver 直接镜像抓取真实屏幕 DISPLAY=:0
+        # 启动 x0vncserver 直接镜像抓取真实屏幕（显示号动态探测）
         env = os.environ.copy()
         env["USER"] = username
         env["HOME"] = str(Path(f"/home/{username}"))
-        env["DISPLAY"] = ":0"
-        
+
         # 寻找真实桌面的 Xauthority 凭据
         xauth_candidates = [
             "/run/user/1000/gdm/Xauthority",
@@ -397,19 +445,21 @@ def start_vnc_session(username: str) -> dict:
             os.environ.get("XAUTHORITY", "")
         ]
         xauth_path = next((p for p in xauth_candidates if p and Path(p).exists()), "")
+        real_display, xauth_path = _detect_real_display(xauth_path)
+        env["DISPLAY"] = real_display
         if xauth_path:
             env["XAUTHORITY"] = xauth_path
 
         x0vnc_bin = shutil.which("x0vncserver") or "/usr/bin/x0vncserver"
         vnc_cmd = [
             x0vnc_bin,
-            "-display", ":0",
+            "-display", real_display,
             "-rfbport", str(vnc_port),
             "-rfbauth", str(vnc_passwd_file),
             "-localhost", "yes",   # 仅本机监听，安全
             "-SecurityTypes", "VncAuth"
         ]
-        log.info("Starting x0vncserver (Real Display :0): %s", " ".join(vnc_cmd))
+        log.info("Starting x0vncserver (Real Display %s): %s", real_display, " ".join(vnc_cmd))
         proc = subprocess.Popen(vnc_cmd, env=env)
 
         # 等待端口就绪
@@ -422,8 +472,9 @@ def start_vnc_session(username: str) -> dict:
             except (socket.error, ConnectionRefusedError):
                 time.sleep(0.5)
 
-        if not connected:
-            raise RuntimeError(f"VNC server on port {vnc_port} failed to start")
+        if not connected or proc.poll() is not None:
+            proc.kill()
+            raise RuntimeError(f"VNC server on port {vnc_port} failed to start (display {real_display})")
 
         # 寻址 websockify 可执行程序
         websockify_bin = shutil.which("websockify")
@@ -463,14 +514,16 @@ def start_vnc_session(username: str) -> dict:
             "ws_port":     ws_port,
             "ws_proc":     ws_proc,
             "internal_pass": internal_pass,
+            "real_display": real_display,
+            "xauth_path":  xauth_path,
             "last_active": time.time(),
         }
         active_sessions[username] = info
         log.info("Session started for %s: display=:%d ws_port=%d", username, display, ws_port)
 
-    # 剪贴板桥用于镜像真实桌面 :0 的 X11 剪贴板（x0vncserver 不支持 RFB 剪贴板）
+    # 剪贴板桥用于镜像真实桌面的 X11 剪贴板（x0vncserver 不支持 RFB 剪贴板）
     try:
-        _start_clipboard_bridge(":0", xauth_path)
+        _start_clipboard_bridge(info.get("real_display", ":0"), info.get("xauth_path", ""))
     except Exception as e:
         log.warning("Clipboard bridge unavailable: %s", e)
 
