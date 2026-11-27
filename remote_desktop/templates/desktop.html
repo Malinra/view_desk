@@ -824,11 +824,13 @@ function connect() {
   });
 }
 
-// 通知 noVNC 视口大小改变（实现自适应分辨率）
+// 浏览器窗口变化时只做等比缩放（noVNC 自动处理）。
+// 注意：绝不能开启 resizeSession —— x0vncserver 镜像的是真实物理显示器，
+// 开启后会按浏览器尺寸通过 RandR 改掉物理屏分辨率（例如被改成 800x600）。
 function sendViewportSize() {
   if (!rfb) return;
   rfb.scaleViewport = true;
-  rfb.resizeSession = true;
+  rfb.resizeSession = false;
 }
 
 window.addEventListener('resize', sendViewportSize);
