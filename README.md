@@ -19,7 +19,7 @@
 - ⚡ **动态按需分配与回收**：按需拉起 VNC 与 Websockify 代理端口，会话空闲自动超时释放，不浪费 GPU/CPU 算力。
 - 🛡️ **高安全隔离**：底层 VNC 端口仅绑定本地回环（`127.0.0.1`），杜绝直接暴露公网被端口扫描与暴力破解。
 - 📋 **双向剪贴板同步**：浏览器与远程桌面之间可直接复制粘贴文本；内置 X11 剪贴板桥，兼容不支持 RFB 剪贴板的 `x0vncserver`。
-- 🔄 **高可用守护体系**：内置精准 PID + 端口双重探测保活脚本（`keepalive_daemon.sh`）与无损平滑重启机制。
+- 🔄 **高可用守护体系**：内置 HTTP 健康检查 + 精准 PID 识别的保活脚本（`keepalive_daemon.sh`）与无损平滑重启机制。
 - 📦 **双轨制架构**：同时提供**原生轻量级方案**（Flask + noVNC）与**企业级容器方案**（Apache Guacamole + RDP/Docker）。
 
 ---
@@ -167,16 +167,19 @@ http://<服务器IP>:8080/guacamole/
 | :--- | :--- |
 | `remote_desktop/start.sh` | 自动探测执行环境并前台启动 Web 网关 |
 | `remote_desktop/restart.sh` | 精准探测端口占用，平滑重启网关进程，绝不误伤其他服务 |
-| `remote_desktop/keepalive_daemon.sh` | 端口与 PID 双重存活探测，适合配置于 Cron 定时任务实现自动拉起 |
+| `remote_desktop/keepalive_daemon.sh` | HTTP 健康检查 + PID 精准识别，带互斥锁，适合由调度平台 / Cron 定时执行实现自动拉起 |
 | `remote_desktop/clipboard_bridge.py` | X11 剪贴板桥守护进程，由 `app.py` 自动拉起，无需手动运行 |
 | `install_remote_desktop.sh` | 自动化安装系统依赖、初始化虚拟环境、配置 Systemd 与 NGINX |
 
-#### 配置 Cron 定时保活（可选）
-如需系统异常崩溃时自动拉起服务，可在 crontab 中加入：
+#### 配置定时保活（可选）
+把 `keepalive_daemon.sh` 交给调度平台或 Cron 定时执行即可（例如每 5 分钟一次）。脚本会：
+- 用 HTTP 请求首页做健康检查，进程卡死时自动结束并重新拉起；
+- 用 `flock` 互斥，与 `restart.sh` 并发执行也只会有一个实例；
+- 状态日志输出到 stdout；服务正常/拉起成功返回 0，拉起失败或端口被其他程序占用返回 1，便于平台告警。
+
+使用 Cron 时建议把输出追加到日志文件，而不是丢弃：
 ```bash
-crontab -e
-# 每 5 分钟检查一次，挂掉自动拉起
-*/5 * * * * /bin/bash /path/to/view_desk/remote_desktop/keepalive_daemon.sh >/dev/null 2>&1
+*/5 * * * * /bin/bash /path/to/view_desk/remote_desktop/keepalive_daemon.sh >> /path/to/view_desk/remote_desktop/keepalive.log 2>&1
 ```
 
 ---

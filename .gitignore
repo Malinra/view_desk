@@ -50,6 +50,7 @@ venv.bak/
 service.log
 server.log
 app.pid
+.keepalive.lock
 
 # ==========================================
 # Temporary Files & OS Specific
