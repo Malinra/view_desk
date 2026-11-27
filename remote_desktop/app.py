@@ -357,6 +357,31 @@ def _find_free_ws_port() -> int:
                 continue
     raise RuntimeError("No free websockify port available")
 
+def _port_open(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+def _kill_vnc_on_port(port: int):
+    """/usr/bin/x0vncserver 是会自行后台化的包装脚本，Popen 句柄拿不到真正的服务进程，
+    这里按 -rfbport 精确匹配本用户的 x0vncserver 进程并结束。"""
+    uid = os.getuid()
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if proc.stat().st_uid != uid:
+                continue
+            args = (proc / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if any(b"x0vncserver" in a or b"X0tigervnc" in a for a in args[:2]) \
+                and b"-rfbport" in args and str(port).encode() in args:
+            try:
+                os.kill(int(proc.name), signal.SIGTERM)
+            except OSError:
+                pass
+
 def _detect_real_display(default_xauth: str = "") -> tuple:
     """探测当前真实物理桌面的 DISPLAY 与 XAUTHORITY。
 
@@ -403,7 +428,7 @@ def start_vnc_session(username: str) -> dict:
     # 已有会话但 x0vncserver / websockify 已退出（例如桌面注销重登），先清理再重建
     with sessions_lock:
         existing = active_sessions.get(username)
-    if existing and (existing["vnc_proc"].poll() is not None
+    if existing and (not _port_open(existing["vnc_port"])
                      or existing["ws_proc"].poll() is not None):
         log.warning("Stale session for %s detected (VNC/websockify exited), restarting", username)
         stop_vnc_session(username)
@@ -472,8 +497,8 @@ def start_vnc_session(username: str) -> dict:
             except (socket.error, ConnectionRefusedError):
                 time.sleep(0.5)
 
-        if not connected or proc.poll() is not None:
-            proc.kill()
+        if not connected:
+            _kill_vnc_on_port(vnc_port)
             raise RuntimeError(f"VNC server on port {vnc_port} failed to start (display {real_display})")
 
         # 寻址 websockify 可执行程序
@@ -541,13 +566,14 @@ def stop_vnc_session(username: str):
         info["ws_proc"].wait(timeout=5)
     except Exception:
         pass
-    # 停 x0vncserver
+    # 停 x0vncserver（包装脚本已自行退出，需按端口结束真实服务进程）
     if "vnc_proc" in info:
         try:
             info["vnc_proc"].terminate()
             info["vnc_proc"].wait(timeout=5)
         except Exception:
             pass
+    _kill_vnc_on_port(info["vnc_port"])
     log.info("Session stopped for %s", username)
 
 def _ensure_xstartup():
